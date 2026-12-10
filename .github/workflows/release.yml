@@ -27,6 +27,19 @@ jobs:
         python -m pip install --upgrade pip
         python -m pip install build
 
+    - name: Set version from tag
+      run: |
+        VERSION=${GITHUB_REF#refs/tags/v}
+        python - <<EOF
+        import re
+        from pathlib import Path
+        p = Path("pyproject.toml")
+        text = p.read_text()
+        text = re.sub(r'^version = "[^"]+"', f'version = "$VERSION"', text, count=1, flags=re.M)
+        p.write_text(text)
+        EOF
+        grep '^version = ' pyproject.toml
+
     - name: Build package
       run: python -m build
 
