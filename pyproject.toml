@@ -1,6 +1,6 @@
 [project]
 name = "Flywizz"
-version = "0.1.0"
+version = "0.2.0"
 description = "Open source unofficial API wrapper to get flight data from Wizz Air."
 readme = "README.md"
 requires-python = ">=3.10"
