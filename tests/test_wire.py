@@ -411,3 +411,27 @@ def test_parse_connecting_flight_dates_collapses_identical_rows():
         (datetime(2026, 11, 3), 0),
         (datetime(2026, 11, 3), 1),
     ]
+
+
+def test_parse_multi_arrival_reads_outbound_flights_envelope():
+    """The live API wraps results in `outboundFlights`; the legacy
+    `arrivalStationResults` key is mirrored but no longer the primary
+    envelope."""
+    parsed = parse_multi_arrival(
+        {
+            "outboundFlights": {
+                "buD-EIN": ["2026-11-02T00:00:00"],
+                "buD-LTN": ["2026-11-03T00:00:00"],
+            },
+            "returnFlights": {},
+            "arrivalStationResults": {
+                "buD-EIN": ["2026-11-02T00:00:00"],
+            },
+            "isArrivalLimitExceeded": False,
+        },
+        ["LTN", "EIN"],
+    )
+    assert parsed == {
+        "LTN": [datetime(2026, 11, 3)],
+        "EIN": [datetime(2026, 11, 2)],
+    }

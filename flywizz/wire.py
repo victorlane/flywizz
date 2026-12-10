@@ -214,9 +214,11 @@ def parse_multi_arrival(
 ) -> Dict[str, list[datetime]]:
     """Turn a multi-arrival response into ``{destination: [dates]}``.
 
-    Two upstream quirks are absorbed here.
+    Three upstream quirks are absorbed here.
 
-    The result keys are route pairs run through ASP.NET's camel-casing, which
+    The results arrive under ``outboundFlights`` (the legacy
+    ``arrivalStationResults`` key is still mirrored). Result keys are route
+    pairs run through ASP.NET's camel-casing, which
     mangles the leading run of capitals: ``BUD-EIN`` arrives as ``buD-EIN``.
     Rather than trust that transformation, keys are matched back to the
     stations that were asked for.
@@ -236,8 +238,15 @@ def parse_multi_arrival(
             f"and returned nothing; ask for at most {MAX_ARRIVAL_STATIONS}"
         )
 
+    # The live API wraps results in ``outboundFlights`` and mirrors the
+    # legacy ``arrivalStationResults`` key alongside it. Prefer the new
+    # envelope, fall back to the old one so cached/older responses keep
+    # working. ``returnFlights`` is ignored: this call is one-way.
+    results = raw.get("outboundFlights")
+    if results is None:
+        results = raw.get("arrivalStationResults")
     by_destination: Dict[str, list[datetime]] = {}
-    for key, values in (raw.get("arrivalStationResults") or {}).items():
+    for key, values in (results or {}).items():
         _, _, arrival = key.upper().partition("-")
         if not arrival:
             continue

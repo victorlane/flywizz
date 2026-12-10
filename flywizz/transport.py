@@ -16,11 +16,13 @@ un-awaited coroutines would hand the same one out twice.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import logging
 import random
 import re
+import threading
 import time
 from typing import Any, Dict, Optional, Protocol, Tuple
 
@@ -108,6 +110,21 @@ def _scrape_version(html: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _raise_for_retryable_status(path: str, response: httpx.Response) -> None:
+    """Raise ``httpx.HTTPStatusError`` for 5xx so tenacity retries it.
+
+    ``_interpret`` handles JSON errors and the bot gate; a 5xx from a
+    proxy or an upstream hiccup is transient and must be retried *before*
+    the body is parsed (which is usually not JSON at all).
+    """
+    if 500 <= response.status_code < 600:
+        raise httpx.HTTPStatusError(
+            f"{path} answered {response.status_code}",
+            request=response.request,
+            response=response,
+        )
+
+
 def _interpret(path: str, response: httpx.Response) -> Dict[str, Any]:
     """Turn a raw response into parsed JSON, or the right exception."""
     if response.status_code == 429:
@@ -177,6 +194,7 @@ class WizzairTransport:
         self.api_version = api_version
         self.kasada_headers = dict(kasada_headers or {})
         self._session_ready = False
+        self._session_lock = threading.Lock()
 
     @property
     def base(self) -> str:
@@ -195,21 +213,29 @@ class WizzairTransport:
         self.close()
 
     def _ensure_session(self) -> None:
-        """Warm cookies, discover the API version, mint a verification token."""
+        """Warm cookies, discover the API version, mint a verification token.
+
+        The flag is set only after the warm-up finishes, and the whole
+        sequence is under a lock, so concurrent callers cannot observe a
+        half-warmed transport.
+        """
         if self._session_ready:
             return
-        self._session_ready = True
-        try:
-            home = self.client.get(HOMEPAGE_URL)
-            if self.api_version is None:
-                self.api_version = _scrape_version(home.text) or DEFAULT_API_VERSION
-        except httpx.HTTPError:
-            logger.warning("Could not warm session from %s", HOMEPAGE_URL)
-            self.api_version = self.api_version or DEFAULT_API_VERSION
-        try:
-            self.client.get(f"{self.base}/userSession/new")
-        except httpx.HTTPError:
-            logger.warning("Could not mint a verification token")
+        with self._session_lock:
+            if self._session_ready:
+                return
+            try:
+                home = self.client.get(HOMEPAGE_URL)
+                if self.api_version is None:
+                    self.api_version = _scrape_version(home.text) or DEFAULT_API_VERSION
+            except httpx.HTTPError:
+                logger.warning("Could not warm session from %s", HOMEPAGE_URL)
+                self.api_version = self.api_version or DEFAULT_API_VERSION
+            try:
+                self.client.get(f"{self.base}/userSession/new")
+            except httpx.HTTPError:
+                logger.warning("Could not mint a verification token")
+            self._session_ready = True
 
     def _auth_headers(self) -> Dict[str, str]:
         # The token rotates: read it fresh from the jar on every request.
@@ -239,8 +265,7 @@ class WizzairTransport:
             json=body,
             headers=self._auth_headers(),
         )
-        if 500 <= response.status_code < 600:
-            response.raise_for_status()
+        _raise_for_retryable_status(path, response)
         return response
 
     def _call(
@@ -255,7 +280,12 @@ class WizzairTransport:
             response = self._request(method, path, params, body)
         except httpx.HTTPError as exc:
             raise WizzairException(f"request to {path} failed: {exc}") from exc
-        return _interpret(path, response)
+        try:
+            return _interpret(path, response)
+        except WizzairException:
+            raise
+        except Exception as exc:
+            raise WizzairException(f"unexpected response from {path}: {exc}") from exc
 
     def get_json(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self._call("GET", path, params=params)
@@ -279,6 +309,7 @@ class AsyncWizzairTransport:
         self.api_version = api_version
         self.kasada_headers = dict(kasada_headers or {})
         self._session_ready = False
+        self._session_lock = asyncio.Lock()
 
     @property
     def base(self) -> str:
@@ -295,20 +326,30 @@ class AsyncWizzairTransport:
         await self.aclose()
 
     async def _ensure_session(self) -> None:
+        """Warm cookies, discover the API version, mint a verification token.
+
+        ``_session_ready`` is set only after the warm-up completes. The
+        original set it first, so concurrent ``get_flight_dates_multi``
+        batches raced past the warm-up and sent requests with no API
+        version or verification token.
+        """
         if self._session_ready:
             return
-        self._session_ready = True
-        try:
-            home = await self.client.get(HOMEPAGE_URL)
-            if self.api_version is None:
-                self.api_version = _scrape_version(home.text) or DEFAULT_API_VERSION
-        except httpx.HTTPError:
-            logger.warning("Could not warm session from %s", HOMEPAGE_URL)
-            self.api_version = self.api_version or DEFAULT_API_VERSION
-        try:
-            await self.client.get(f"{self.base}/userSession/new")
-        except httpx.HTTPError:
-            logger.warning("Could not mint a verification token")
+        async with self._session_lock:
+            if self._session_ready:
+                return
+            try:
+                home = await self.client.get(HOMEPAGE_URL)
+                if self.api_version is None:
+                    self.api_version = _scrape_version(home.text) or DEFAULT_API_VERSION
+            except httpx.HTTPError:
+                logger.warning("Could not warm session from %s", HOMEPAGE_URL)
+                self.api_version = self.api_version or DEFAULT_API_VERSION
+            try:
+                await self.client.get(f"{self.base}/userSession/new")
+            except httpx.HTTPError:
+                logger.warning("Could not mint a verification token")
+            self._session_ready = True
 
     def _auth_headers(self) -> Dict[str, str]:
         headers = dict(self.kasada_headers)
@@ -337,8 +378,7 @@ class AsyncWizzairTransport:
             json=body,
             headers=self._auth_headers(),
         )
-        if 500 <= response.status_code < 600:
-            response.raise_for_status()
+        _raise_for_retryable_status(path, response)
         return response
 
     async def _call(
@@ -353,7 +393,12 @@ class AsyncWizzairTransport:
             response = await self._request(method, path, params, body)
         except httpx.HTTPError as exc:
             raise WizzairException(f"request to {path} failed: {exc}") from exc
-        return _interpret(path, response)
+        try:
+            return _interpret(path, response)
+        except WizzairException:
+            raise
+        except Exception as exc:
+            raise WizzairException(f"unexpected response from {path}: {exc}") from exc
 
     async def get_json(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return await self._call("GET", path, params=params)

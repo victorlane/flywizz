@@ -146,3 +146,31 @@ def test_cache_wrappers_reject_the_other_kind_of_transport():
         CachingTransport(_AsyncRecorder())
     with pytest.raises(TypeError, match="CachingTransport"):
         AsyncCachingTransport(_Recorder())
+
+
+@pytest.mark.asyncio
+async def test_async_warmup_is_not_raced_by_concurrent_calls():
+    """Regression: `_session_ready` used to flip before the first await,
+    so concurrent multi-arrival batches skipped the warm-up entirely."""
+    import asyncio
+
+    from flywizz.transport import AsyncWizzairTransport
+
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "userSession/new" in str(request.url):
+            await asyncio.sleep(0.05)
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={"outboundFlights": {}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    transport = AsyncWizzairTransport(client=client)
+
+    await asyncio.gather(*(transport.get_json("search/flightDates") for _ in range(10)))
+
+    assert calls[0] == "https://www.wizzair.com/en-gb"
+    assert calls[1].endswith("/userSession/new")
+    assert len(calls) == 12  # one warm-up pair + ten actual calls
+    await transport.aclose()

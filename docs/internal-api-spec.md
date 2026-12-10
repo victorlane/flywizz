@@ -202,13 +202,23 @@ Still no prices.
 
 ```json
 {
-  "arrivalStationResults": {
+  "outboundFlights": {
     "buD-EIN": ["2026-10-02T00:00:00", "2026-10-03T00:00:00"],
     "buD-LTN": ["2026-10-02T00:00:00"]
   },
+  "returnFlights": {},
+  "arrivalStationResults": { ...same as outboundFlights... },
   "isArrivalLimitExceeded": false
 }
 ```
+
+`outboundFlights` is the current envelope; `arrivalStationResults` is the
+legacy key, still mirrored by the API. Flywizz reads either.
+
+**The two schedule surfaces can disagree.** `flightDates` and
+`FlightDatesMultiArrival` are computed from different snapshots and have been
+observed returning genuinely different day sets for the same route. Treat
+each as its own view; do not assert equality between them.
 
 Three traps, all of them silent:
 
